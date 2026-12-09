@@ -1,0 +1,114 @@
+name: Verify and publish complete offline Memoria
+on:
+  push:
+    branches: [memoria-offline-art-integration]
+    paths: ['.github/workflows/memoria-offline-release.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+  pages: write
+concurrency:
+  group: memoria-offline-release
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install Pillow
+      - name: Reuse the ongoing artwork build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run watch 48340247840 --repo "$GITHUB_REPOSITORY" --exit-status || true
+          git fetch origin main
+          git checkout -B release-base origin/main
+          git checkout "$GITHUB_SHA" -- games/memoria.html games/sw.js
+          if [ ! -f games/art/credits.json ]; then
+            python scripts/build_memoria_art.py
+          fi
+      - name: Verify all 198 bundled images
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from PIL import Image
+          import hashlib,json
+          root=Path('games/art')
+          credits=json.loads((root/'credits.json').read_text())
+          assert len(credits)==198
+          expected={f'{t}-{v}.webp' for t in range(1,12) for v in range(18)}
+          assert {x['file'] for x in credits}==expected
+          assert len({x['source'] for x in credits})==198
+          hashes=set()
+          for name in expected:
+              p=root/name
+              with Image.open(p) as image:
+                  assert image.format=='WEBP' and min(image.size)>=40
+                  image.verify()
+              hashes.add(hashlib.sha256(p.read_bytes()).digest())
+          assert len(hashes)==198
+          PY
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --no-save playwright && npx playwright install --with-deps chromium
+      - name: Test all themes with networking disabled
+        run: |
+          python -m http.server 8765 >/tmp/memoria-server.log 2>&1 &
+          node --input-type=module <<'JS'
+          import {chromium} from 'playwright';
+          import assert from 'node:assert/strict';
+          const browser=await chromium.launch({headless:true});
+          try {
+            const context=await browser.newContext({viewport:{width:390,height:844}});
+            const page=await context.newPage();
+            page.on('pageerror',e=>console.error(e));
+            await page.goto('http://localhost:8765/games/memoria.html');
+            await page.waitForFunction(()=>navigator.serviceWorker.controller!==null,{},{timeout:180000});
+            await page.waitForFunction(()=>document.querySelector('#offline-state').textContent.includes('準備完了'),{},{timeout:180000});
+            await context.setOffline(true);
+            await page.reload();
+            await page.waitForFunction(()=>document.querySelector('#offline-state').textContent.includes('準備完了'));
+            for(let t=0;t<12;t++){
+              await page.locator('#config select').nth(1).selectOption(String(t));
+              await page.locator('#levels button').last().click();
+              const cards=page.locator('#board .card');
+              assert.equal(await cards.count(),t===0?26:36);
+              if(t){
+                await page.waitForFunction(()=>Array.from(document.querySelectorAll('#board img')).every(i=>i.complete&&i.naturalWidth>0));
+                assert.equal(await page.locator('#board img').evaluateAll(a=>new Set(a.map(i=>i.src)).size),18);
+              }
+              await cards.first().click();
+              assert.equal(await cards.first().evaluate(e=>e.classList.contains('open')),true);
+              await page.locator('#back').click();
+            }
+            await page.locator('#config select').first().selectOption('cpu');
+            await page.locator('#config select').nth(1).selectOption('3');
+            await page.locator('#settings').click();
+            await page.locator('#modal select').nth(2).selectOption('other');
+            await page.getByRole('button',{name:'保存して戻る'}).click();
+            await page.locator('#levels button').first().click();
+            await page.waitForFunction(()=>Number(document.querySelector('#moves').textContent)>0);
+            console.log('All 12 themes, offline reload, 198 images and CPU smoke test passed');
+          } finally {await browser.close()}
+          JS
+      - name: Publish only after validation
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add games/memoria.html games/sw.js games/art
+          git commit -m 'Release verified offline Memoria with 12 distinct artwork themes'
+          git fetch origin main
+          git rebase origin/main
+          git push origin HEAD:main
+      - name: Request Pages rebuild
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds"
